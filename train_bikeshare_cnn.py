@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass
 import math
 from numbers import Integral, Real
 from pathlib import Path
 import random
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 import numpy as np
 import pandas as pd
@@ -20,6 +22,7 @@ from torch.utils.data import DataLoader, Dataset
 
 
 DATA_PATH = Path(__file__).resolve().with_name("pedal_bikeshare_data.csv")
+_CSV_READ_LOCK = Lock()
 REQUIRED_COLUMNS = (
     "instant", "mnth", "holiday", "weekday", "workingday",
     "weathersit", "temp", "hum", "windspeed", "count",
@@ -105,11 +108,28 @@ def set_seed(seed: int) -> None:
 def load_and_engineer_features(csv_path):
     """读取按日排序的 CSV，当日分支仅包含预测前已知的日历。"""
     try:
-        df = pd.read_csv(csv_path)
+        # 将表头和字段按原文读取，逐条核对记录宽度后再转换数值。
+        with _CSV_READ_LOCK:
+            field_limit = csv.field_size_limit()
+            try:
+                # Python 解析器默认上限为 131072 字符，这里保留长可选字段的兼容性。
+                csv.field_size_limit(max(field_limit, 2**31 - 1))
+                raw = pd.read_csv(
+                    csv_path, header=None, engine="python", encoding="utf-8-sig",
+                    dtype=str, keep_default_na=False,
+                )
+            finally:
+                csv.field_size_limit(field_limit)
     except pd.errors.EmptyDataError as error:
         raise ValueError("CSV 没有表头或数据") from error
-    if not isinstance(df.index, pd.RangeIndex):
+    except pd.errors.ParserError as error:
+        raise ValueError("CSV 解析失败，请检查引号、字段长度和数据行字段数") from error
+    if raw.isna().to_numpy().any():
         raise ValueError("CSV 数据行的字段数须与表头一致")
+    columns = pd.Index(raw.iloc[0].tolist())
+    if not columns.is_unique:
+        raise ValueError("CSV 表头含有重复列名")
+    df = raw.iloc[1:].set_axis(columns, axis=1)
 
     missing = [column for column in REQUIRED_COLUMNS if column not in df.columns]
     if missing:
@@ -236,13 +256,16 @@ class DualBranchBikeshareCNN(nn.Module):
 
 
 class PinballLoss(nn.Module):
-    def __init__(self, quantile=0.8):
+    def __init__(self, quantile=0.8, *, overprediction_weight=None):
         super().__init__()
         self.q = quantile
+        self.overprediction_weight = (
+            1 - quantile if overprediction_weight is None else overprediction_weight
+        )
 
     def forward(self, y_pred, y_true):
         residual = y_true - y_pred
-        return torch.maximum(self.q * residual, (self.q - 1) * residual).mean()
+        return torch.maximum(self.q * residual, -self.overprediction_weight * residual).mean()
 
 
 def standardize_fold(X_seq_tr, X_today_tr, X_seq_test, X_today_test):
@@ -269,7 +292,7 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
     elif mode == "regression_mse":
         criterion = nn.MSELoss()
     else:
-        criterion = PinballLoss(config.quantile)
+        criterion = PinballLoss(config.quantile, overprediction_weight=config.cost_threshold)
 
     training = BikeshareDualDataset(X_seq_tr, X_today_tr, y_tr)
     loader = DataLoader(
@@ -287,6 +310,8 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
             optimizer.zero_grad()
             prediction = model(batch_seq.to(device), batch_today.to(device))
             loss = criterion(prediction, batch_y.to(device))
+            if not torch.isfinite(loss).item():
+                raise ValueError(f"模式 {mode} 的训练损失超出有限数值范围")
             loss.backward()
             optimizer.step()
         scheduler.step()
@@ -296,6 +321,8 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
         seq_tensor = torch.tensor(X_seq_test.transpose(0, 2, 1), dtype=torch.float32, device=device)
         today_tensor = torch.tensor(X_today_test, dtype=torch.float32, device=device)
         prediction = model(seq_tensor, today_tensor)
+        if not torch.isfinite(prediction).all().item():
+            raise ValueError(f"模式 {mode} 产生了非有限的预测值")
         if mode == "classification":
             prediction = prediction.sigmoid()
         else:
@@ -343,12 +370,16 @@ def _score_decision(actual, hire, config):
         actual & ~hire, config.false_negative_cost,
         np.where(~actual & hire, config.false_positive_cost, 0.0),
     )
+    try:
+        total_cost = math.fsum(per_day_cost)
+    except OverflowError as error:
+        raise ValueError("样本期错判总成本超出浮点表示范围") from error
     return per_day_cost, {
         "n_days": len(actual),
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "accuracy": (tp + tn) / len(actual),
         "recall": tp / (tp + fn) if tp + fn else np.nan,
-        "cost": per_day_cost.sum(),
+        "cost": total_cost,
     }
 
 
@@ -389,7 +420,7 @@ def run_experiments(data_path=DATA_PATH, *, config=DEFAULT_CONFIG, device="cpu")
     quantile_residual = counts - pinball
     pinball_metrics = _regression_metrics(counts, pinball) | {
         "pinball_loss": np.maximum(
-            config.quantile * quantile_residual, (config.quantile - 1) * quantile_residual
+            config.quantile * quantile_residual, -config.cost_threshold * quantile_residual
         ).mean(),
         "quantile_coverage": (counts <= pinball).mean(),
     }
@@ -421,21 +452,26 @@ def build_plot(daily, metrics, *, config=DEFAULT_CONFIG):
     labels = {
         "history": f"{config.window_size}-day history",
         "classification_default": "Classifier p > 0.50",
-        "classification_cost": f"Classifier p > {config.cost_threshold:.2f}",
+        "classification_cost": f"Classifier p > {config.cost_threshold}",
         "mse": "MSE regression",
-        "pinball": f"Pinball q={config.quantile:.2f}",
+        "pinball": f"Pinball q={config.quantile}",
     }
     fig, ax = plt.subplots(1, 2, figsize=(13.5, 4.8), layout="constrained")
-    bars = ax[0].barh(metrics["strategy"].map(labels), metrics["cost"])
+    costs = metrics["cost"].to_numpy(dtype=float)
+    peak_cost = float(costs.max())
+    rescale = peak_cost > 1e12 or 0 < peak_cost < 0.01
+    plotted_costs = costs / peak_cost if rescale else costs
+    bars = ax[0].barh(metrics["strategy"].map(labels), plotted_costs)
     ax[0].invert_yaxis()
     ax[0].set_title(f"Misclassification cost on {len(daily)} test days")
-    ax[0].set_xlabel("Example cost units")
-    ax[0].set_xlim(0, max(float(metrics["cost"].max()) * 1.22, 1))
-    ax[0].bar_label(bars, [f"{value:,.0f}" for value in metrics["cost"]], padding=4)
+    ax[0].set_xlabel("Fraction of maximum cost" if rescale else "Example cost units")
+    ax[0].set_xlim(0, max(float(plotted_costs.max()) * 1.22, 1))
+    cost_labels = [f"{value:,.0f}" if not rescale and value.is_integer() else f"{value:.4g}" for value in costs]
+    ax[0].bar_label(bars, cost_labels, padding=4)
 
     ax[1].plot(daily["instant"], daily["count"], label="Observed rentals", alpha=0.7)
     ax[1].plot(daily["instant"], daily["mse_demand"], label="MSE forecast", alpha=0.85)
-    ax[1].plot(daily["instant"], daily["pinball_demand"], label=f"Quantile {config.quantile:.2f}", alpha=0.75)
+    ax[1].plot(daily["instant"], daily["pinball_demand"], label=f"Quantile {config.quantile}", alpha=0.75)
     ax[1].axhline(
         config.demand_threshold, color="0.35", linestyle="--",
         label=f"Demand threshold ({config.demand_threshold:g})",

@@ -1,5 +1,6 @@
 """Regression checks for the forward-looking Bikeshare evaluation."""
 
+import csv
 import tempfile
 import unittest
 from dataclasses import replace
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
+import torch
 
 import train_bikeshare_cnn as bikeshare
 
@@ -110,6 +112,93 @@ class BikeshareRegressionTests(unittest.TestCase):
         self.csv_path.write_text(shifted)
         with self.assertRaisesRegex(ValueError, "字段数"):
             bikeshare.load_and_engineer_features(self.csv_path)
+
+    def test_loader_rejects_ambiguous_records_and_corrupted_counts(self):
+        header, first, *rest = self.raw.assign(note=1).to_csv(index=False).splitlines()
+        fields = first.split(",")
+        del fields[header.split(",").index("count")]
+        cases = (
+            ("missing field with optional tail", "\n".join([header, ",".join(fields), *rest]), "字段数"),
+            ("duplicate header", "\n".join([f"{header},count", *(f"{row},999" for row in [first, *rest])]), "重复"),
+            ("boolean counts", self.raw.assign(count=False).to_csv(index=False), "count"),
+            ("NUL in count", self.raw.assign(count="6500\x00junk").to_csv(index=False), "count"),
+        )
+        for name, content, error in cases:
+            with self.subTest(name=name):
+                self.csv_path.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, error):
+                    bikeshare.load_and_engineer_features(self.csv_path)
+
+    def test_loader_preserves_valid_quoted_compressed_records(self):
+        path = self.csv_path.with_suffix(".csv.gz")
+        notes = ['contains, "quotes"\nand a newline', "", "x" * 131_073] + ["optional"] * (len(self.raw) - 3)
+        data = self.raw.copy()
+        data.insert(0, "campaign,weather", notes)
+        data.iloc[::-1].to_csv(
+            path, index=False, encoding="utf-8-sig", lineterminator="\r\n",
+        )
+        field_limit = csv.field_size_limit()
+        loaded, _, _ = bikeshare.load_and_engineer_features(path)
+        self.assertEqual(csv.field_size_limit(), field_limit)
+        self.assertEqual(loaded["campaign,weather"].tolist(), notes)
+        np.testing.assert_array_equal(loaded["count"], self.raw["count"])
+
+    def test_real_training_rejects_nonfinite_mse_loss(self):
+        self.write_fixture(self.raw.head(4).assign(count=1e23))
+        config = replace(self.config, window_size=1, initial_train_days=3, n_folds=1, batch_size=2)
+        with self.assertRaisesRegex(ValueError, "训练损失"):
+            bikeshare.run_cv_experiment("regression_mse", data_path=self.csv_path, config=config)
+
+    def test_classifier_rejects_nonfinite_logit_before_sigmoid(self):
+        self.write_fixture(self.raw.head(4))
+        config = replace(self.config, window_size=1, initial_train_days=3, n_folds=1, batch_size=2)
+
+        class NonfiniteAtInference(bikeshare.DualBranchBikeshareCNN):
+            def forward(self, x_seq, x_today):
+                prediction = super().forward(x_seq, x_today)
+                return prediction if self.training else torch.full_like(prediction, float("inf"))
+
+        with patch.object(bikeshare, "DualBranchBikeshareCNN", NonfiniteAtInference):
+            with self.assertRaisesRegex(ValueError, "非有限的预测值"):
+                bikeshare.run_cv_experiment(data_path=self.csv_path, config=config)
+
+    def test_aggregate_cost_overflow_is_reported(self):
+        config = replace(self.config, false_positive_cost=4e307, false_negative_cost=4e307)
+        with self.assertRaisesRegex(ValueError, "总成本"):
+            bikeshare._score_decision(np.ones(5, dtype=bool), np.zeros(5, dtype=bool), config)
+
+    def test_plot_handles_large_finite_costs_and_precise_thresholds(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib import pyplot as plt
+
+        config = replace(self.config, false_positive_cost=1, false_negative_cost=999)
+        daily = pd.DataFrame({"instant": [113], "count": [6000], "mse_demand": [6000], "pinball_demand": [6001]})
+        metrics = pd.DataFrame({"strategy": ["classification_cost", "pinball"], "cost": [1.6e308, 0]})
+        figure = bikeshare.build_plot(daily, metrics, config=config)
+        self.addCleanup(plt.close, figure)
+        figure.canvas.draw()
+        self.assertTrue(np.isfinite(figure.axes[0].get_xlim()).all())
+        self.assertEqual(
+            [label.get_text() for label in figure.axes[0].get_yticklabels()],
+            ["Classifier p > 0.001", "Pinball q=0.999"],
+        )
+
+    def test_pinball_preserves_overprediction_cost_weight(self):
+        config = replace(self.config, false_positive_cost=1, false_negative_cost=6e15)
+        loss = bikeshare.PinballLoss(config.quantile, overprediction_weight=config.cost_threshold)
+        predicted = torch.tensor([6e15], dtype=torch.float64)
+        self.assertAlmostEqual(loss(predicted, torch.zeros_like(predicted)).item(), 1.0)
+
+        self.write_fixture(self.raw.assign(count=0))
+
+        def forecasts(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, config, device):
+            return np.full(len(X_seq_test), 0.5 if mode == "classification" else 6e15)
+
+        with patch.object(bikeshare, "_predict_fold", side_effect=forecasts):
+            _, metrics = bikeshare.run_experiments(self.csv_path, config=config)
+        self.assertAlmostEqual(metrics.set_index("strategy").loc["pinball", "pinball_loss"], 1.0)
 
     def test_score_and_decision_agree_at_float32_boundary(self):
         config = replace(self.config, false_positive_cost=0.123456789, false_negative_cost=0.876543211)
