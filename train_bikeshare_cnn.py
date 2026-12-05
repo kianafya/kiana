@@ -287,6 +287,14 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
     X_seq_tr, X_today_tr, X_seq_test, X_today_test = standardize_fold(
         X_seq_tr, X_today_tr, X_seq_test, X_today_test
     )
+    return _fit_and_predict(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, config, device)
+
+
+def _fit_and_predict(
+    X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, config, device,
+    *, model=None, batch_generator=None, capture_attention=False,
+):
+    """Fit on a prepared training segment and predict its paired, standardized test segment."""
     if mode == "classification":
         criterion = nn.BCEWithLogitsLoss()
     elif mode == "regression_mse":
@@ -297,9 +305,11 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
     training = BikeshareDualDataset(X_seq_tr, X_today_tr, y_tr)
     loader = DataLoader(
         training, batch_size=config.batch_size, shuffle=True,
-        drop_last=(len(training) % config.batch_size == 1),
+        drop_last=(len(training) % config.batch_size == 1), generator=batch_generator,
     )
-    model = DualBranchBikeshareCNN(X_seq_tr.shape[-1], X_today_tr.shape[-1]).to(device)
+    if model is None:
+        model = DualBranchBikeshareCNN(X_seq_tr.shape[-1], X_today_tr.shape[-1])
+    model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
     )
@@ -320,7 +330,10 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
     with torch.no_grad():
         seq_tensor = torch.tensor(X_seq_test.transpose(0, 2, 1), dtype=torch.float32, device=device)
         today_tensor = torch.tensor(X_today_test, dtype=torch.float32, device=device)
-        prediction = model(seq_tensor, today_tensor)
+        if capture_attention:
+            prediction, weights = model(seq_tensor, today_tensor, return_attn=True)
+        else:
+            prediction = model(seq_tensor, today_tensor)
         if not torch.isfinite(prediction).all().item():
             raise ValueError(f"模式 {mode} 产生了非有限的预测值")
         if mode == "classification":
@@ -330,6 +343,8 @@ def _predict_fold(X_seq_tr, X_today_tr, y_tr, X_seq_test, X_today_test, mode, co
     values = prediction.cpu().numpy()
     if not np.isfinite(values).all():
         raise ValueError(f"模式 {mode} 产生了非有限的预测值")
+    if capture_attention:
+        return values, weights.cpu().numpy()
     return values
 
 
@@ -393,6 +408,14 @@ def _regression_metrics(counts, prediction):
     return {"rmse": np.sqrt(np.mean(np.square(residual))), "mae": np.mean(np.abs(residual))}
 
 
+def _pinball_metrics(counts, prediction, config):
+    residual = counts - prediction
+    return _regression_metrics(counts, prediction) | {
+        "pinball_loss": np.maximum(config.quantile * residual, -config.cost_threshold * residual).mean(),
+        "quantile_coverage": (counts <= prediction).mean(),
+    }
+
+
 def run_experiments(data_path=DATA_PATH, *, config=DEFAULT_CONFIG, device="cpu"):
     """运行三种模型和历史基线，返回逐日预测与指标。"""
     df, samples, folds = _prepare(data_path, config)
@@ -417,19 +440,12 @@ def run_experiments(data_path=DATA_PATH, *, config=DEFAULT_CONFIG, device="cpu")
         "pinball_demand": pinball,
     })
     cls_metrics = _probability_metrics(actual, probability)
-    quantile_residual = counts - pinball
-    pinball_metrics = _regression_metrics(counts, pinball) | {
-        "pinball_loss": np.maximum(
-            config.quantile * quantile_residual, -config.cost_threshold * quantile_residual
-        ).mean(),
-        "quantile_coverage": (counts <= pinball).mean(),
-    }
     strategies = (
         ("history", frequency > config.cost_threshold, _probability_metrics(actual, frequency)),
         ("classification_default", probability > 0.5, cls_metrics),
         ("classification_cost", probability > config.cost_threshold, cls_metrics),
         ("mse", mse > config.demand_threshold, _regression_metrics(counts, mse)),
-        ("pinball", pinball > config.demand_threshold, pinball_metrics),
+        ("pinball", pinball > config.demand_threshold, _pinball_metrics(counts, pinball, config)),
     )
     summaries = []
     for strategy, hire, extra_metrics in strategies:
