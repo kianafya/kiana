@@ -1,46 +1,51 @@
-# Pedal Bikeshare 需求预测与拖车调度决策（双分支 1D-CNN）
+# Pedal Bikeshare
 
-本项目针对 **Pedal Bikeshare** 共享单车案例（366 天完整年度数据），使用 **PyTorch 双分支一维卷积神经网络（1D-CNN）** 解决单车需求预测与不对称成本下的拖车雇佣决策问题。
-
-## 项目文件说明
-
-| 文件 | 说明 |
-| :--- | :--- |
-| `Pedal_Bikeshare_要求.pdf` | 原始案例背景与 6 道作业要求 PDF |
-| `pedal_bikeshare_data.csv` | 366 天完整年度共享单车需求与天气数据 |
-| `Pedal_Bikeshare_1DCNN.ipynb` | Jupyter Notebook 完整实现（逐行中文注释 + 已运行保存的全部表格与高清图表） |
-| `train_bikeshare_cnn.py` | Spyder 专用 Python 脚本（逐行中文注释 + 运行自动绘图） |
-| `问题解答与1DCNN实验总结.md` | 6 道题完整解答、双分支 1D-CNN 建模思路与详细分析 |
-
-## 模型思路概览
-
-1. **双分支 1D-CNN 架构**：
-   - **左路（1D-CNN 时序卷积分支）**：输入过去 7 天（$t-7 \sim t-1$）的多变量历史序列（天气、日历及历史真实需求量，形状 `14 × 7`），提取短期需求惯性与天气演变趋势；
-   - **右路（当日天气预报分支）**：输入第 $t$ 天当天的天气预报与日历特征（13 维，绝不含当天 `count`，零信息泄露），直接捕捉当日突发恶劣天气；
-   - **融合预测头**：拼接两路特征输出高需求概率或每日需求量，配合 `BatchNorm1d`、`AdaptiveAvgPool1d`、`Dropout` 与 `AdamW` 权重衰减防止小样本过拟合。
-2. **零泄露验证策略**：采用 **14 天季节分块 5 折交叉验证 + 7 天 Embargo 隔离带**，既覆盖春、夏、秋、冬四季，又杜绝滑动窗口重叠泄露。
-3. **代价敏感决策**：针对“漏雇拖车（FN）导致客户流失代价高于误雇拖车（FP）”的业务特征，对比了理论最优概率阈值 $t^* = \frac{C_{\text{FP}}}{C_{\text{FP}} + C_{\text{FN}}}$ 与非对称分位数损失（Pinball Loss）。
-
-## 5 折交叉验证实测结果
-
-- 二分类双分支 1D-CNN **`ROC-AUC = 0.9287`**（有效预测日：359 天，示例成本 $C_{\text{FP}} = 500$，$C_{\text{FN}} = 2000$）
-
-| 方案 | 准确率 (Acc) | 高需求召回率 (Recall) | TP | FP (误雇) | FN (漏雇) | TN | 全年总业务成本 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 分类 1D-CNN（默认阈值 0.50） | 87.74% | 87.71% | 157 | 22 | 22 | 158 | 55,000 |
-| **分类 1D-CNN（成本最优阈值 0.20）** | 81.34% | **96.09%** | 172 | 60 | **7** | 120 | **44,000（最优）** |
-| MSE 回归 1D-CNN（阈值 6000） | 78.27% | 65.92% | 118 | 17 | 61 | 163 | 130,500 |
-| **Pinball 分位数回归 1D-CNN（阈值 6000）** | 82.73% | **94.41%** | 169 | 52 | **10** | 128 | **46,000** |
+用共享单车的历史租赁量、天气和日历数据预测高需求日，并比较拖车雇佣策略。项目提供可复跑的 Python 脚本、Notebook 和逐日评估结果。每日租赁次数超过 6,000 是高需求的代理标签。
 
 ## 快速运行
 
+建议使用 Python 3.12。以下命令在仓库目录运行。
+
 ```bash
-# 安装依赖（Anaconda 环境一般已自带 numpy/pandas/scikit-learn/matplotlib/jupyter）
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-# 方式一：在 Jupyter Notebook 中打开查看与运行
-jupyter notebook
-
-# 方式二：直接运行 Python 脚本（或用 Spyder 打开按 F5）
-python train_bikeshare_cnn.py
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python train_bikeshare_cnn.py --no-show
 ```
+
+Windows 可用 `py -3.12 -m venv .venv` 创建环境，并在 PowerShell 中用 `.venv\Scripts\Activate.ps1` 激活。脚本会从其所在目录读取默认 CSV，可用 `--data` 指定同字段数据，用 `--output-dir` 指定结果根目录。去掉 `--no-show` 可查看图窗。
+
+每次运行会在 `outputs/run-*` 下生成一套文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `predictions.csv` | 真实日编号、各模型分数、雇车决策和逐日错判成本 |
+| `metrics.csv` | 策略级成本、误雇和漏雇计数、预测质量指标 |
+| `experiments.png` | 策略成本和需求预测曲线 |
+
+在同一环境安装 notebook 后，用 `python -m notebook` 打开 [实验 Notebook](Pedal_Bikeshare_1DCNN.ipynb) 并运行全部单元格。Notebook 和命令行调用同一个训练模块。回归测试用 `python -m unittest discover -s tests -v` 执行。
+
+## 模型和评估
+
+- **输入。** 历史分支用前七天的租赁量、实测天气和日历，当日分支只用当日日历。测试假定前一天的统计在当天决策前可用。
+- **时间切分。** 前 112 天用于积累历史，日编号 113–366 分为五个连续测试段。每段在开始前训练和拟合标准化器，网络固定训练 120 轮。
+- **比较方法。** 双分支 1D-CNN 分别用二元交叉熵、MSE 和 Pinball 损失训练，通过 AdamW 施加解耦权重衰减。七日基线在最近七天至少两天超过 6,000 时雇车。
+- **成本。** 误雇计 500，漏雇计 2,000。分类阈值比较 0.50 和 0.20。0.20 是给定成本与校准概率时的理论阈值。结果汇总还包含 AUC、Brier 分数和 Pinball 分位数覆盖率。
+
+## 参考结果
+
+macOS ARM 单线程 CPU、Python 3.12.16、PyTorch 2.15.0、随机种子 42。所有策略使用同一批 254 个测试日。
+
+| 方案 | 误雇 | 漏雇 | 示例错判成本 |
+| --- | ---: | ---: | ---: |
+| 七日历史基线 | 57 | 4 | 36,500 |
+| 分类 CNN，阈值 0.50 | 45 | 37 | 96,500 |
+| 分类 CNN，阈值 0.20 | 62 | 19 | 69,000 |
+| MSE 回归 CNN | 33 | 23 | 62,500 |
+| Pinball 回归 CNN | 62 | 3 | 37,000 |
+
+分类 CNN 的合并 AUC 为 0.7250，Pinball 分位数覆盖率为 87.40%。七日基线在这次复跑的成本最低。结果衡量这一时期、给定阈值和示例成本下的错判损失。
+
+## 数据来源
+
+[随附 CSV](pedal_bikeshare_data.csv) 使用 Hadi Fanaee-T 的 Bike Sharing 日表中 2012 年的 366 条记录。选取实验所需字段，将 instant 重编号为 1–366，将 cnt 改名为 count，并沿用源数据的天气字段单位。[UCI 数据集与许可](https://archive.ics.uci.edu/dataset/275/bike-sharing-dataset) · [数据 DOI](https://doi.org/10.24432/C5W894) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
